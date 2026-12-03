@@ -17,12 +17,16 @@
 <meta property="og:title" content="Transfert QR – Partagez des fichiers entre vos appareils">
 <meta property="og:description" content="Envoyez et recevez des fichiers, photos, vidéos et documents entre téléphone et ordinateur par QR code, code ou lien, sans câble ni compte.">
 <meta property="og:url" content="https://mathurin0501.github.io/Download/">
+<meta property="og:image" content="https://mathurin0501.github.io/Download/icon-512.png">
+<meta property="og:image:alt" content="Logo de Transfert QR">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Transfert QR – Partage de fichiers entre appareils">
 <meta name="twitter:description" content="Transférez des fichiers entre téléphone et ordinateur par QR code, code temporaire ou lien, sans câble ni compte.">
+<meta name="twitter:image" content="https://mathurin0501.github.io/Download/icon-512.png">
+<meta name="twitter:image:alt" content="Logo de Transfert QR">
 <meta name="application-name" content="Transfert QR">
 <link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -99,6 +103,8 @@ h2{margin:0 0 6px;font-size:22px}
 .btn:active{transform:scale(.97)}
 .btn.ghost{background:rgba(255,255,255,.1);color:var(--ink);box-shadow:none;margin-top:6px;font-size:13px;padding:10px 18px}
 .row{display:flex;flex-direction:column;align-items:center;gap:10px}
+.install-panel{text-align:center;margin-top:10px}
+.install-panel .hint{margin-top:8px}
 footer{text-align:center;color:var(--mute);font-size:12px;margin-top:18px;opacity:.8}
 /* scanner */
 .scanbox{position:relative;aspect-ratio:1;border-radius:24px;overflow:hidden;background:#000;box-shadow:0 0 0 4px rgba(255,255,255,.12),0 20px 50px rgba(124,58,237,.35)}
@@ -296,11 +302,77 @@ footer{text-align:center;color:var(--mute);font-size:12px;margin-top:18px;opacit
   <div id="hlist"></div>
 </section>
 <footer>Transfert direct et chiffré entre les deux appareils</footer>
-<div style="text-align:center;margin-top:10px">
-  <button class="btn ghost" id="install" hidden>📲 Installer l'application</button>
-  <p class="hint" id="iosHint" hidden>Sur iPhone : touchez Partager, puis « Sur l'écran d'accueil » pour installer l'application.</p>
+<div class="install-panel" id="installPanel" hidden>
+  <button type="button" class="btn ghost" id="install">📲 Installer l’application</button>
+  <p class="hint" id="installHelp" role="status" hidden></p>
 </div>
 </main>
+
+<script>
+(() => {
+  const panel = document.getElementById('installPanel');
+  const button = document.getElementById('install');
+  const help = document.getElementById('installHelp');
+  const standalone = matchMedia('(display-mode: standalone)');
+  const ios = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  let deferredPrompt;
+  let installed = false;
+
+  function updateVisibility() {
+    panel.hidden = installed || standalone.matches || navigator.standalone === true;
+  }
+
+  function showHelp() {
+    if (ios) {
+      help.textContent = 'Sur iPhone ou iPad, ouvrez ce site dans Safari. Touchez Partager, puis « Sur l’écran d’accueil ». Activez « Ouvrir comme app web » si l’option apparaît, puis touchez Ajouter.';
+    } else if (!window.isSecureContext || location.protocol === 'file:') {
+      help.textContent = 'Ouvrez le site sur son adresse HTTPS pour installer l’application.';
+    } else {
+      help.textContent = 'Ouvrez le menu du navigateur et cherchez « Installer l’application » ou « Ajouter à l’écran d’accueil ». Sur Safari pour Mac, choisissez Fichier, puis « Ajouter au Dock ». Si aucune option ne s’affiche, essayez Chrome ou Edge.';
+    }
+    help.hidden = false;
+  }
+
+  addEventListener('beforeinstallprompt', event => {
+    event.preventDefault();
+    deferredPrompt = event;
+    help.hidden = true;
+  });
+
+  addEventListener('appinstalled', () => {
+    installed = true;
+    deferredPrompt = undefined;
+    updateVisibility();
+  });
+
+  standalone.addEventListener('change', updateVisibility);
+  updateVisibility();
+
+  button.addEventListener('click', async () => {
+    if (!deferredPrompt) {
+      showHelp();
+      return;
+    }
+
+    const prompt = deferredPrompt;
+    deferredPrompt = undefined;
+    button.disabled = true;
+    try {
+      await prompt.prompt();
+      const { outcome } = await prompt.userChoice;
+      if (outcome === 'accepted') {
+        installed = true;
+        updateVisibility();
+      }
+    } catch (error) {
+      showHelp();
+    } finally {
+      button.disabled = false;
+    }
+  });
+})();
+</script>
 
 <script type="module">
 import { ReliableTransfer } from './robust-transfer.js';
@@ -456,13 +528,6 @@ if ('serviceWorker' in navigator) {
   // Ouverte plusieurs heures : recherche des versions recentes toutes les 10 minutes.
   setInterval(() => { if (!document.hidden) checkAppUpdates(true); }, 10 * 60 * 1000);
 }
-let dip = null;
-addEventListener('beforeinstallprompt', e => { e.preventDefault(); dip = e; $('install').hidden = false; });
-addEventListener('appinstalled', () => { $('install').hidden = true; });
-$('install').onclick = async () => { if (!dip) return; dip.prompt(); await dip.userChoice; dip = null; $('install').hidden = true; };
-const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !standalone) $('iosHint').hidden = false;
-
 const HK = 'transfertqr_hist';
 const UP = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>';
 const DOWN = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m0 0-6-6m6 6 6-6"/></svg>';
