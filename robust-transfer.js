@@ -10,6 +10,8 @@ const MAGIC = 0x52543244; // RT2D
 const HEADER_SIZE = 44;
 const DEFAULT_CHUNK_SIZE = 16 * 1024 - HEADER_SIZE;
 const ACK_INTERVAL = 256 * 1024;
+const MAX_BATCH_FILES = 8;
+const MAX_BATCH_FILE_BYTES = 4 * 1024 * 1024;
 // Back-pressure adaptive: PCs can keep a wider window, phones stay conservative.
 const MOBILE_DEVICE = typeof navigator !== 'undefined' &&
   /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
@@ -305,7 +307,7 @@ export class ReliableTransfer {
       if (!this.isConnected || (this.sender && this.sender.channel !== this.channel)) throw new Error('Connexion perdue. Reconnectez les appareils et réessayez.');
       if (this.sender?.failed) throw this.sender.failed;
       if (predicate()) return;
-      if (Date.now() - started > timeout) throw new Error('Délai dépassé : la connexion ou le récepteur ne répond plus.');
+      if (Date.now() - Math.max(started, this.sender?.lastAdvance || 0) > timeout) throw new Error('Délai dépassé : la connexion ou le récepteur ne répond plus.');
       const channel = this.channel;
       await new Promise(resolve => {
         const wake = () => { clearTimeout(timer); channel?.removeEventListener('bufferedamountlow',wake); this.waiters.delete(wake); channel?.removeEventListener('close',wake); resolve(); };
@@ -334,11 +336,13 @@ export class ReliableTransfer {
       for (let cursor = 0; cursor < items.length;) {
         const batch = [];
         let size = 0;
-        const cap = Math.min(2 * 1024 * 1024, this.windowBytes);
+        // Batch file references, never whole files. The wire window below is
+        // shared across every file, including those still awaiting their ACK.
+        const canBatch = fast && !MOBILE_DEVICE;
         do {
           const {file, id} = items[cursor];
           if (!(file instanceof Blob)) throw new TypeError('Sélectionnez un fichier File ou Blob.');
-          if (batch.length && (file.size > 512 * 1024 || size + file.size > cap)) break;
+          if (batch.length && file.size > MAX_BATCH_FILE_BYTES) break;
           if (this.outgoing.has(id)) throw new Error('Identifiant de fichier en double.');
           const meta = {type:'file', id, name:safeName(file.name), size:file.size,
             mime:String(file.type || 'application/octet-stream'), chunkSize};
@@ -347,8 +351,8 @@ export class ReliableTransfer {
           this.outgoing.set(id,state);
           size += file.size;
           cursor++;
-          if (!fast || MOBILE_DEVICE || file.size > 512 * 1024) break;
-        } while (cursor < items.length && batch.length < 8);
+          if (!canBatch || file.size > MAX_BATCH_FILE_BYTES) break;
+        } while (cursor < items.length && batch.length < MAX_BATCH_FILES);
         for (const state of batch) {
           const {file, id, meta} = state;
           run.id = id;
@@ -373,8 +377,11 @@ export class ReliableTransfer {
               frameFor(i+j,bytes.subarray(j*chunkSize,(j+1)*chunkSize))));
             for (let j=0; j<count; j++) {
               const end = Math.min(file.size,(i+j+1)*chunkSize);
-              await this.waitFor(() => this.channel.bufferedAmount + packets[j].byteLength <= this.maxBufferedBytes &&
-                end - state.acknowledged <= this.windowBytes);
+              await this.waitFor(() => {
+                if (this.channel.bufferedAmount + packets[j].byteLength > this.maxBufferedBytes) return false;
+                const inFlight = batch.reduce((sum,s) => sum + s.sentThrough - s.acknowledged, 0);
+                return inFlight + end - state.sentThrough <= this.windowBytes;
+              });
               state.sentThrough = end;
               this.channel.send(packets[j]);
             }
@@ -483,6 +490,8 @@ export class ReliableTransfer {
         const s = this.outgoing.get(msg.id);
         if (!s || s.id !== msg.id || !Number.isSafeInteger(msg.offset)) return;
         if (s.accepted && msg.offset >= s.acknowledged && msg.offset <= Math.min(s.meta.size, s.sentThrough ?? s.acknowledged)) {
+          // A slow but advancing connection is not a stalled one.
+          if (msg.offset > s.acknowledged) this.sender.lastAdvance = Date.now();
           s.acknowledged = msg.offset;
           this.sendProgress(s);
         }

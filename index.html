@@ -381,7 +381,11 @@ const ICON = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke
 document.querySelectorAll('.ic').forEach(e => e.innerHTML = ICON);
 
 const fmt = n => n === 0 ? '0 o' : n >= 1e9 ? (n/1e9).toFixed(2)+' Go' : n >= 1e6 ? (n/1e6).toFixed(1)+' Mo' : Math.max(1,Math.round(n/1e3))+' Ko';
-const fmtT = s => !isFinite(s) ? '–' : s < 60 ? Math.ceil(s)+' s' : Math.floor(s/60)+' min '+String(Math.ceil(s%60)).padStart(2,'0');
+const fmtT = seconds => {
+  if (!Number.isFinite(seconds)) return '–';
+  const rounded = Math.ceil(Math.max(0, seconds));
+  return rounded < 60 ? rounded+' s' : Math.floor(rounded/60)+' min '+String(rounded%60).padStart(2,'0');
+};
 /* ============ MISE A JOUR AUTOMATIQUE (site et PWA) ============ */
 // Ne jamais recharger lorsqu'un transfert, une reception ou un telechargement est affiche.
 // La mise a jour en attente sera appliquee au prochain retour a l'accueil.
@@ -411,28 +415,55 @@ addEventListener('beforeunload', event => {
   }
 });
 
-let t0 = 0, lastProgressTime = 0, lastProgressBytes = 0, progressStartBytes = 0, smoothSpeed = 0;
-function progress(done, total) {
-  const now = performance.now();
-  if (!t0) { t0 = now; lastProgressTime = now; lastProgressBytes = done; progressStartBytes = done; smoothSpeed = 0; }
-  const elapsed = (now - lastProgressTime) / 1000;
-  if (elapsed >= .15) {
-    const instant = Math.max(0, done - lastProgressBytes) / elapsed;
-    smoothSpeed = smoothSpeed ? smoothSpeed * .7 + instant * .3 : instant;
-    lastProgressBytes = done;
-    lastProgressTime = now;
-  }
-  const p = total ? Math.min(100, done / total * 100) : 100;
-  const average = (now - t0) > 600 ? Math.max(0, done - progressStartBytes) / ((now - t0) / 1000) : 0;
-  const speed = smoothSpeed || average;
-  $('pct').textContent = Math.floor(p);
-  $('fill').style.width = p + '%';
-  $('spd').textContent = speed ? fmt(speed) + '/s' : '–';
-  $('eta').textContent = speed ? fmtT((total - done) / speed) : '–';
-  $('amt').textContent = fmt(done);
+// Estimates use actual byte advances. Signaling and the initial disk open
+// must not be extrapolated to all the remaining bytes.
+const samples = [];
+let measuredTotal = null, staleProgressTimer = null;
+function clearRate() {
+  clearTimeout(staleProgressTimer);
+  staleProgressTimer = null;
+  samples.length = 0;
+  $('spd').textContent = '–';
+  $('eta').textContent = '–';
 }
 function resetProgress() {
-  t0 = 0; lastProgressTime = 0; lastProgressBytes = 0; progressStartBytes = 0; smoothSpeed = 0;
+  clearRate();
+  measuredTotal = null;
+  $('pct').textContent = '0';
+  $('fill').style.width = '0%';
+  $('amt').textContent = fmt(0);
+}
+function progress(done, total) {
+  const now = performance.now();
+  const last = samples[samples.length-1];
+  if (total !== measuredTotal || (last && (done < last.bytes || now-last.time >= 5000))) clearRate();
+  measuredTotal = total;
+  const p = total ? Math.min(100, done / total * 100) : 100;
+  $('pct').textContent = Math.floor(p);
+  $('fill').style.width = p + '%';
+  $('amt').textContent = fmt(done);
+  if (done >= total) {
+    clearRate();
+    $('eta').textContent = '0 s';
+    return;
+  }
+  if (!done || done === samples[samples.length-1]?.bytes) return;
+  // Bound the sample count even when hundreds of small files finish at once.
+  const prev = samples[samples.length-1];
+  if (prev && samples.length > 1 && now-prev.time < 80) {
+    prev.bytes = done;
+  } else {
+    samples.push({time:now,bytes:done});
+  }
+  while (samples.length > 3 && samples[1].time <= now-3000) samples.shift();
+  const elapsed = now-samples[0].time;
+  if (elapsed >= 300) {
+    const rate = (done-samples[0].bytes)*1000/elapsed;
+    $('spd').textContent = fmt(rate) + '/s';
+    $('eta').textContent = elapsed >= 1000 && samples.length >= 3 ? fmtT((total-done)/rate) : '–';
+  }
+  clearTimeout(staleProgressTimer);
+  staleProgressTimer = setTimeout(clearRate,5000);
 }
 
 /* QR code stylé : points ronds, repères arrondis, dégradé et logo central */
@@ -579,7 +610,7 @@ const writeRecord = (key,value) => {try{localStorage.setItem(key,JSON.stringify(
 const removeRecord = key => {try{localStorage.removeItem(key);}catch(_){}};
 const secureId = () => crypto.randomUUID ? crypto.randomUUID() : [...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,'0')).join('');
 const NET_TIP = ' Sur Opera, vérifiez que le VPN est désactivé. Essayez Edge/Chrome sur les deux PC. Un réseau invité ou un pare-feu peuvent également bloquer WebRTC.';
-const APP_BUILD = 'V13-20261220';
+const APP_BUILD = 'V13.1-20261220';
 let lastNetworkDiagnostic = '';
 $('copyDiag').onclick = e => copyTxt(e.currentTarget, lastNetworkDiagnostic);
 
@@ -708,6 +739,7 @@ function receive(id) {
     if (reason) lastIssue = reason;
     if (finished || retryTimer) return;
     clearConnectTimer();
+    clearRate();
     if (attempts >= 8) {
       stopWithError((everConnected ? 'La connexion a été perdue.' : 'Impossible de connecter les deux appareils.') +
         (lastIssue ? ' ' + lastIssue : '') + ' Vérifiez que le code affiché sur le PC émetteur est toujours valide.');
@@ -803,6 +835,7 @@ function receive(id) {
     const gen = ++generation;
     clearConnectTimer();
     if (conn) { const previous = conn; conn = null; try { previous.close(); } catch (e) {} }
+    clearRate();
     attempts++;
     if (!peer.open) {
       retry('Le service de mise en relation n’est pas encore disponible.');
@@ -1082,6 +1115,7 @@ else {
     const s = {id:uniqueShare(),items,link:linkText,total:items?total(items):0,recipients:new Map(),finished:false,activeConn:null,created:Date.now()};
     const expire=()=>{if(s.finished)return;if([...s.recipients.values()].some(r=>r.running)||Date.now()-s.lastActivity<SHARE_TTL){s.expiry=setTimeout(expire,SHARE_TTL);return;}s.expired=true;updateRecipients(s);closeSession(s);};
     s.lastActivity=Date.now();s.expiry=setTimeout(expire,SHARE_TTL);
+    resetProgress();
     session=s;return s;
   };
   const setItems = async (entries, root) => {
@@ -1143,8 +1177,10 @@ else {
       $('sub').textContent='Code : '+code;
       $('pstat').textContent=complete.length+' terminé(s) · '+running.length+' en cours · '+waiting.length+' en attente'+(!running.length&&waiting[0]?.lastError?' — '+waiting[0].lastError:'');
       if(s.items){setChip(label(s.items),s.total);progress(all.reduce((sum,r)=>sum+(r.complete?s.total:r.bytes),0),s.total*all.length);}
+      if (!running.length) clearRate();
       show('prog');
     } else if(complete.length){
+      clearRate();
       $('title').textContent=s.items?'Envoi terminé':'Lien envoyé';
       $('sub').textContent=s.expired?'Code expiré.':'Code : '+code+' — partage toujours disponible';
       $('dmsg').textContent=(s.items?label(s.items):s.link)+' · '+complete.length+' destinataire(s)';
@@ -1178,6 +1214,7 @@ else {
     c.on('close',disconnect);c.on('error',()=>{try{c.close();}catch(_){}disconnect();});
     c.on('open',async()=>{
       clearTimeout(opened);if(s.finished||r.conn!==c){try{c.close();}catch(_){}return;}
+      if (![...s.recipients.values()].some(other=>other.running)) clearRate();
       r.running=true;r.complete=false;updateRecipients(s);
       let transfer;
       try{
