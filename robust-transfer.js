@@ -98,7 +98,23 @@ async function decodeFrame(buffer) {
 function storageAvailable() {
   return Boolean(globalThis.navigator?.storage?.getDirectory);
 }
-async function createSink(id, preferDisk, size, chunkSize, memoryBudget = MEMORY_SINK_LIMIT) {
+// Keep at most one closed, idle worker per receiver between consecutive files.
+// No file handle survives release. Never share a worker between active receivers.
+class DiskWorkerSlot {
+  take() {
+    clearTimeout(this.timer);
+    const worker = this.idle;
+    this.idle = null;
+    return worker || new Worker(new URL('./storage-worker.js', import.meta.url), {type:'module'});
+  }
+  release(worker) {
+    worker.onmessage = worker.onerror = null;
+    if (this.idle) { worker.terminate(); return; }
+    this.idle = worker;
+    this.timer = setTimeout(() => { worker.terminate(); this.idle = null; }, 5000);
+  }
+}
+async function createSink(id, preferDisk, size, chunkSize, memoryBudget, slot) {
   const memoryLimit = Math.min(MEMORY_SINK_LIMIT, Math.max(0, memoryBudget));
   const fileName = `rt1-${id}.partial`;
   const key = `tqrx-partial:${id}`;
@@ -116,7 +132,7 @@ async function createSink(id, preferDisk, size, chunkSize, memoryBudget = MEMORY
       if (estimate?.quota != null && estimate?.usage != null && size - offset > estimate.quota - estimate.usage) {
         throw new Error('Espace de stockage insuffisant.');
       }
-      worker = new Worker(new URL('./storage-worker.js', import.meta.url), {type:'module'});
+      worker = slot.take();
       let serial = 0;
       const pending = new Map();
       worker.onmessage = ({data}) => {
@@ -133,15 +149,24 @@ async function createSink(id, preferDisk, size, chunkSize, memoryBudget = MEMORY
       });
       offset = await call('open',{fileName,offset});
       const handle = await dir.getFileHandle(fileName);
+      let flushed = offset;
       const checkpoint = async position => {
+        if (flushed === position) return;
         await call('flush');
+        flushed = position;
         try { localStorage.setItem(key, JSON.stringify({size,chunkSize,offset:position,at:Date.now()})); } catch (_) {}
       };
       return {
         kind:'opfs', offset, fileName,
         async append(bytes) { const copy = bytes.slice(); await call('write',{buffer:copy.buffer},[copy.buffer]); },
         checkpoint,
-        async finish(name,type) { await checkpoint(size); await call('close'); worker.terminate(); const file = await handle.getFile(); return new File([file],name,{type}); },
+        async finish(name,type) {
+          await checkpoint(size);
+          await call('close');
+          const file = new File([await handle.getFile()],name,{type});
+          slot.release(worker);
+          return file;
+        },
         async abort() { try { await call('close'); } catch (_) {} worker.terminate(); try { await dir.removeEntry(fileName); } catch (_) {} try { localStorage.removeItem(key); } catch (_) {} }
       };
     } catch (e) { worker?.terminate(); if (size > memoryLimit) throw new Error('Stockage disque indisponible : ' + e.message); }
@@ -185,6 +210,9 @@ export class ReliableTransfer {
     this.memoryBudget = options.memoryBudget || (() => MEMORY_SINK_LIMIT);
     this.handlers = null;
     this.progressHistory = new Map();
+    this.diskWorker = new DiskWorkerSlot();
+    this.outgoing = new Map();
+    this.waiters = new Set();
   }
 
   emitProgress(payload) {
@@ -206,7 +234,10 @@ export class ReliableTransfer {
     this.detachChannel();
     this.channel = channel;
     this.channel.binaryType = 'arraybuffer';
-    this.chunkSize = Math.min(this.configuredChunkSize || DEFAULT_CHUNK_SIZE, 64 * 1024 - HEADER_SIZE);
+    const limit = peerConnection?.sctp?.maxMessageSize;
+    const preferred = MOBILE_DEVICE ? DEFAULT_CHUNK_SIZE : chooseChunkSize(peerConnection);
+    this.chunkSize = Math.min(this.configuredChunkSize || preferred, 65536 - HEADER_SIZE,
+      Number.isFinite(limit) && limit > 0 ? limit - HEADER_SIZE : Infinity);
     if (this.chunkSize < 1024) throw new Error('Taille des blocs invalide.');
     channel.bufferedAmountLowThreshold = Math.min(this.maxBufferedBytes / 2, 1024 * 1024);
     const onMessage = e => {
@@ -215,7 +246,9 @@ export class ReliableTransfer {
       const length = typeof e.data === 'string' ? e.data.length * 2 : (e.data.byteLength ?? e.data.size ?? 0);
       if (length > 65536 || this.queuedBytes + length > 16 * 1024 * 1024) { channel.close(); return; }
       this.queuedBytes += length;
-      this.receiveQueue = this.receiveQueue.then(() => this.handleMessage(e.data)).catch(async err => {
+      this.receiveQueue = this.receiveQueue.then(() => {
+        if (this.channel === channel && channel.readyState === 'open') return this.handleMessage(e.data);
+      }).catch(async err => {
         this.reportError(err);
         this.sendControlSafe({ type: 'error', id: this.receiver?.id, message: err.message });
         // A corrupt/incomplete chunk cannot be resumed from a trusted offset.
@@ -226,7 +259,11 @@ export class ReliableTransfer {
           try { await current.sink.abort(); } catch (_) {}
         }
         try { if (channel.readyState === 'open') channel.close(); } catch (_) {}
-      }).finally(() => { this.queuedBytes -= length; });
+      }).finally(() => {
+        this.queuedBytes -= length;
+        // An event can fire before its ACK has been parsed by receiveQueue.
+        if (typeof e.data === 'string') for (const wake of this.waiters) wake();
+      });
     };
     const onClose = () => this.onStatus({ state: 'disconnected', message: 'Connexion interrompue. Le transfert peut être retenté.' });
     const onError = () => this.onStatus({ state: 'error', message: 'Erreur du canal WebRTC.' });
@@ -264,66 +301,109 @@ export class ReliableTransfer {
 
   async waitFor(predicate, timeout = TRANSFER_TIMEOUT_MS) {
     const started = Date.now();
-    while (!predicate()) {
+    for (;;) {
       if (!this.isConnected || (this.sender && this.sender.channel !== this.channel)) throw new Error('Connexion perdue. Reconnectez les appareils et réessayez.');
       if (this.sender?.failed) throw this.sender.failed;
+      if (predicate()) return;
       if (Date.now() - started > timeout) throw new Error('Délai dépassé : la connexion ou le récepteur ne répond plus.');
       const channel = this.channel;
       await new Promise(resolve => {
-        const wake = () => { clearTimeout(timer); channel?.removeEventListener('bufferedamountlow',wake); channel?.removeEventListener('message',wake); channel?.removeEventListener('close',wake); resolve(); };
+        const wake = () => { clearTimeout(timer); channel?.removeEventListener('bufferedamountlow',wake); this.waiters.delete(wake); channel?.removeEventListener('close',wake); resolve(); };
         const timer = setTimeout(wake, 100);
         channel?.addEventListener('bufferedamountlow',wake,{once:true});
-        channel?.addEventListener('message',wake,{once:true});
+        this.waiters.add(wake);
         channel?.addEventListener('close',wake,{once:true});
       });
     }
   }
 
   async sendFile(file, { id = transferId() } = {}) {
-    if (!(file instanceof Blob)) throw new TypeError('Sélectionnez un fichier File ou Blob.');
+    await this.sendFiles([{file, id}]);
+    return {id, bytes:file.size};
+  }
+
+  // The receiving application explicitly advertises a fresh desktop session.
+  // Never speculate on offsets for a retry, an older client or a mobile peer.
+  async sendFiles(items, {fast = false} = {}) {
     if (!this.isConnected) throw new Error('Connexion WebRTC non établie.');
     if (this.sender) throw new Error('Un autre envoi est déjà en cours.');
+    const run = this.sender = {channel:this.channel, failed:null};
     const chunkSize = this.chunkSize;
-    const meta = {
-      type: 'file', id, name: safeName(file.name), size: file.size,
-      mime: String(file.type || 'application/octet-stream'), chunkSize
-    };
-    this.lastOutgoing = { file, id };
-    const state = this.sender = { id, meta, accepted: false, acknowledged: 0, finished: false, failed: null, channel: this.channel };
+    let base = 0;
     try {
-      this.onStatus({ state: 'sending', name: meta.name, size: meta.size });
-      this.sendControl(meta);
-      await this.waitFor(() => state.accepted, 30000);
-      const acceptedOffset = state.acknowledged;
-      const startChunk = acceptedOffset === file.size ? Math.ceil(file.size / chunkSize) : acceptedOffset / chunkSize;
-      if (!Number.isInteger(startChunk)) throw new Error('Position de reprise invalide.');
-      const totalChunks = Math.ceil(file.size / chunkSize);
-      if(totalChunks > 0x100000000) throw Error('Fichier trop volumineux pour le protocole.');
-      this.emitProgress({ direction: 'send', name: meta.name, transferred: acceptedOffset, total: file.size, percent: file.size ? acceptedOffset / file.size * 100 : 100 });
-      for (let i = startChunk; i < totalChunks; i++) {
-        const offset = i * chunkSize;
-        // Limit both native WebRTC buffering and unacknowledged receiver work.
-        await this.waitFor(() => this.channel.bufferedAmount <= this.maxBufferedBytes &&
-          offset + Math.min(chunkSize, file.size-offset) - state.acknowledged <= this.windowBytes);
-        const bytes = new Uint8Array(await file.slice(offset, Math.min(offset + chunkSize, file.size)).arrayBuffer());
-        const packet = await frameFor(i, bytes);
-        if (!this.isConnected || this.channel !== state.channel) throw new Error('Connexion interrompue pendant l’envoi.');
-        state.sentThrough = Math.min(file.size, offset + bytes.length);
-        this.channel.send(packet);
+      for (let cursor = 0; cursor < items.length;) {
+        const batch = [];
+        let size = 0;
+        const cap = Math.min(2 * 1024 * 1024, this.windowBytes);
+        do {
+          const {file, id} = items[cursor];
+          if (!(file instanceof Blob)) throw new TypeError('Sélectionnez un fichier File ou Blob.');
+          if (batch.length && (file.size > 512 * 1024 || size + file.size > cap)) break;
+          if (this.outgoing.has(id)) throw new Error('Identifiant de fichier en double.');
+          const meta = {type:'file', id, name:safeName(file.name), size:file.size,
+            mime:String(file.type || 'application/octet-stream'), chunkSize};
+          const state = {file, id, meta, base:base+size, accepted:false, acknowledged:0, sentThrough:0, finished:false};
+          batch.push(state);
+          this.outgoing.set(id,state);
+          size += file.size;
+          cursor++;
+          if (!fast || MOBILE_DEVICE || file.size > 512 * 1024) break;
+        } while (cursor < items.length && batch.length < 8);
+        for (const state of batch) {
+          const {file, id, meta} = state;
+          run.id = id;
+          this.lastOutgoing = {file,id};
+          this.onStatus({state:'sending', name:meta.name, size:file.size});
+          state.fresh = batch.length > 1;
+          state.announced = true;
+          this.sendControl(meta);
+          if (!state.fresh) await this.waitFor(() => state.accepted, 30000);
+          const start = state.fresh ? 0 : state.acknowledged;
+          const total = Math.ceil(file.size / chunkSize);
+          const first = start === file.size ? total : start / chunkSize;
+          if (!Number.isInteger(first) || total > 0x100000000) throw Error('Position ou taille non prise en charge.');
+          if (!state.fresh) this.sendProgress(state);
+          // Bounded contiguous reads amortize File.slice and Web Crypto overhead.
+          // Preserve the negotiated frame size and send strictly in index order.
+          const width = MOBILE_DEVICE ? 1 : 4;
+          for (let i=first; i<total; i+=width) {
+            const count = Math.min(width,total-i);
+            const bytes = new Uint8Array(await file.slice(i*chunkSize,(i+count)*chunkSize).arrayBuffer());
+            const packets = await Promise.all(Array.from({length:count}, (_,j) =>
+              frameFor(i+j,bytes.subarray(j*chunkSize,(j+1)*chunkSize))));
+            for (let j=0; j<count; j++) {
+              const end = Math.min(file.size,(i+j+1)*chunkSize);
+              await this.waitFor(() => this.channel.bufferedAmount + packets[j].byteLength <= this.maxBufferedBytes &&
+                end - state.acknowledged <= this.windowBytes);
+              state.sentThrough = end;
+              this.channel.send(packets[j]);
+            }
+          }
+          // Reliable, ordered delivery + serialized receiver writes guarantee
+          // END follows the last chunk. Still require ACK and COMPLETE per file.
+          state.ended = true;
+          this.sendControl({type:'end',id});
+        }
+        await this.waitFor(() => batch.every(s => s.finished));
+        for (const state of batch) {
+          this.onStatus({state:'sent',name:state.meta.name,size:state.file.size});
+          this.outgoing.delete(state.id);
+        }
+        base += size;
       }
-      await this.waitFor(() => state.acknowledged >= file.size);
-      if (this.channel !== state.channel) throw new Error('Connexion interrompue avant confirmation.');
-      this.sendControl({ type: 'end', id });
-      await this.waitFor(() => state.finished);
-      this.onStatus({ state: 'sent', name: meta.name, size: file.size });
-      return { id, bytes: file.size };
     } catch (e) {
       this.reportError(e);
-      this.onStatus({ state: 'send-failed', message: e.message });
+      this.onStatus({state:'send-failed',message:e.message});
       throw e;
     } finally {
-      if (this.sender === state) this.sender = null;
+      this.outgoing.clear();
+      if (this.sender === run) this.sender = null;
     }
+  }
+
+  sendProgress(s) {
+    this.emitProgress({direction:'send',name:s.meta.name,transferred:s.acknowledged,
+      batchOffset:s.base,total:s.meta.size,percent:s.meta.size ? s.acknowledged/s.meta.size*100 : 100});
   }
 
   /** After reconnecting, resends metadata; the receiver can resume at its last saved block. */
@@ -362,14 +442,21 @@ export class ReliableTransfer {
           this.sendControlSafe({ type: 'error', id, message: 'Un fichier est déjà en cours de réception.' });
           return;
         }
-        if (!this.validateIncoming(msg) && this.receiver?.id !== id) throw new Error('Fichier non autorisé.');
+        if (!this.validateIncoming(msg) && (this.receiver?.id !== id || this.receiver.finished)) throw new Error('Fichier non autorisé.');
         if (this.receiver?.id === id) {
-          if (this.receiver.size !== size || this.receiver.chunkSize !== chunkSize || this.receiver.name !== name) throw new Error('Incompatibilité de reprise.');
+          if (this.receiver.size !== size || this.receiver.name !== name) throw new Error('Incompatibilité de reprise.');
+          // If the new SCTP limit differs, only restart the incomplete file.
+          if (!this.receiver.finished && this.receiver.chunkSize !== chunkSize) {
+            await this.receiver.sink.abort();
+            this.receiver = null;
+          }
+        }
+        if (this.receiver?.id === id) {
           if (this.receiver.failed) throw this.receiver.failed;
           this.sendControlSafe({ type: 'accept', id, offset: this.receiver.receivedBytes });
           break;
         }
-        const sink = await createSink(id, this.preferDisk, size, chunkSize, this.memoryBudget());
+        const sink = await createSink(id, this.preferDisk, size, chunkSize, this.memoryBudget(), this.diskWorker);
         this.receiver = { id, name: safeName(name), size, mime: String(mime || ''), chunkSize,
           sink, receivedBytes: sink.offset, lastAck: sink.offset, nextIndex: Math.ceil(sink.offset / chunkSize), finished: false, failed: null };
         this.onStatus({ state: 'receiving', name: this.receiver.name, size });
@@ -377,25 +464,27 @@ export class ReliableTransfer {
         break;
       }
       case 'accept': {
-        const s = this.sender;
-        if (!s || s.accepted || s.id !== msg.id || !Number.isSafeInteger(msg.offset) ||
+        const s = this.outgoing.get(msg.id);
+        if (!s || !s.announced || s.accepted || s.id !== msg.id || !Number.isSafeInteger(msg.offset) ||
             msg.offset < 0 || msg.offset > s.meta.size) return;
         // Only complete blocks can be resumed (except completed file).
         if (msg.offset !== s.meta.size && msg.offset % s.meta.chunkSize !== 0) {
-          s.failed = new Error('Reprise refusée : position non alignée.'); return;
+          this.sender.failed = new Error('Reprise refusée : position non alignée.'); return;
+        }
+        if (s.fresh && msg.offset !== 0) {
+          this.sender.failed = new Error('Une reprise classique est nécessaire.'); return;
         }
         s.acknowledged = msg.offset;
-        s.sentThrough = msg.offset;
+        if (!s.fresh) s.sentThrough = msg.offset;
         s.accepted = true;
         break;
       }
       case 'ack': {
-        const s = this.sender;
+        const s = this.outgoing.get(msg.id);
         if (!s || s.id !== msg.id || !Number.isSafeInteger(msg.offset)) return;
         if (s.accepted && msg.offset >= s.acknowledged && msg.offset <= Math.min(s.meta.size, s.sentThrough ?? s.acknowledged)) {
           s.acknowledged = msg.offset;
-          this.emitProgress({ direction: 'send', name: s.meta.name, transferred: s.acknowledged,
-            total: s.meta.size, percent: s.meta.size ? s.acknowledged / s.meta.size * 100 : 100 });
+          this.sendProgress(s);
         }
         break;
       }
@@ -416,13 +505,16 @@ export class ReliableTransfer {
         break;
       }
       case 'complete': {
-        const s = this.sender;
-        if (s && s.id === msg.id && s.accepted && s.acknowledged === s.meta.size) s.finished = true;
+        const s = this.outgoing.get(msg.id);
+        if (s && s.id === msg.id && s.ended && s.accepted && s.acknowledged === s.meta.size) {
+          s.finished = true;
+          if (!s.meta.size) this.sendProgress(s);
+        }
         break;
       }
       case 'error': {
-        const s = this.sender;
-        if (s && s.id === msg.id) s.failed = new Error(msg.message || 'Erreur sur le récepteur.');
+        const s = this.outgoing.get(msg.id);
+        if (s && s.id === msg.id) this.sender.failed = new Error(msg.message || 'Erreur sur le récepteur.');
         break;
       }
       case 'cancel': {
@@ -430,8 +522,8 @@ export class ReliableTransfer {
         if (r && r.id === msg.id && !r.finished) {
           await r.sink.abort(); this.receiver = null;
         }
-        const s = this.sender;
-        if (s && s.id === msg.id) s.failed = new Error('Transfert annulé.');
+        const s = this.outgoing.get(msg.id);
+        if (s && s.id === msg.id) this.sender.failed = new Error('Transfert annulé.');
         break;
       }
     }

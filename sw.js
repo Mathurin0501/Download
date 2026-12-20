@@ -1,6 +1,6 @@
 /* Transfert QR : mise a jour automatique pour le site et l'application installee.
    Conserve l'interface, les transferts et l'historique (localStorage) intacts. */
-const CACHE = 'transfert-qr-v12-20261203';
+const CACHE = 'transfert-qr-v13-20261220';
 const APP_ASSETS = ['./', './index.html', './robust-transfer.js', './storage-worker.js', './manifest.webmanifest',
   './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 const CHECK_ASSETS = ['./index.html', './robust-transfer.js', './storage-worker.js'];

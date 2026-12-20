@@ -579,7 +579,7 @@ const writeRecord = (key,value) => {try{localStorage.setItem(key,JSON.stringify(
 const removeRecord = key => {try{localStorage.removeItem(key);}catch(_){}};
 const secureId = () => crypto.randomUUID ? crypto.randomUUID() : [...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,'0')).join('');
 const NET_TIP = ' Sur Opera, vérifiez que le VPN est désactivé. Essayez Edge/Chrome sur les deux PC. Un réseau invité ou un pare-feu peuvent également bloquer WebRTC.';
-const APP_BUILD = 'V11-20261128';
+const APP_BUILD = 'V13-20261220';
 let lastNetworkDiagnostic = '';
 $('copyDiag').onclick = e => copyTxt(e.currentTarget, lastNetworkDiagnostic);
 
@@ -644,6 +644,7 @@ function receive(id) {
   };
   let conn = null, attempts = 0, generation = 0, retryTimer = null, connectTimer = null;
   let finished = false, manifest = null, completedBytes = 0;
+  let freshGeneration = -1;
   let everConnected = false, lastIssue = '', missingCodeErrors = 0;
   const saved = [];
   let memoryUsed=0;
@@ -729,6 +730,9 @@ function receive(id) {
       return;
     }
     if (m.type === 'manifest') {
+      // Finish the previous channel's pending writes before negotiating a resume.
+      await transfer.receiveQueue;
+      if (gen !== generation || finished || !c.open) return;
       const files = m.files;
       if (!Array.isArray(files) || !files.length || files.length > 5000 ||
           files.some(f => !f || typeof f.name !== 'string' || !f.name || f.name.length>255 || /[\\/\x00-\x1f\x7f]/.test(f.name) || !Number.isSafeInteger(f.size) || f.size < 0)) {
@@ -742,7 +746,11 @@ function receive(id) {
         stopWithError('Une autre session a tenté d’utiliser la connexion.'); return;
       }
       if (!manifest) {
-        if (record.share !== m.share) {record={client,share:m.share,files:[],at:Date.now()};writeRecord(resumeKey,record);}
+        if (record.share !== m.share) {
+          if (!/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) freshGeneration = gen;
+          record={client,share:m.share,files:[],at:Date.now()};
+          writeRecord(resumeKey,record);
+        }
         else {
           try {
             const root=await navigator.storage.getDirectory();
@@ -761,7 +769,7 @@ function receive(id) {
       setChip(files.length > 1 ? files.length + ' fichiers' : files[0].name, total);
       $('title').textContent = 'Réception en cours'; $('sub').textContent = '';
       $('pstat').textContent = 'Transfert sécurisé. Gardez cette page ouverte.';
-      c.send(JSON.stringify({ type: 'ready', share: m.share, nextIndex:saved.length }));
+      c.send(JSON.stringify({ type: 'ready', share: m.share, nextIndex:saved.length, fastBatch:gen===freshGeneration && saved.length===0 }));
     } else if (m.type === 'end') {
       if (!manifest || m.share !== manifest.share) return;
       pendingEndShare = m.share;
@@ -769,7 +777,7 @@ function receive(id) {
     } else if (m.type === 'link') {
       if (typeof m.text !== 'string' || m.text.length > 10000) { stopWithError('Lien reçu invalide.'); return; }
       c.send(JSON.stringify({ type: 'link-ack' }));
-      done(); removeRecord(resumeKey); addH('recv', m.text, 0, true);
+      done(); removeRecord(resumeKey); addH('recv', 'Lien reçu', 0, true);
       const u = safeUrl(m.text);
       $('openLnk').hidden = !u; if (u) $('openLnk').href = u;
       $('copyRecv').hidden = false; $('copyRecv').onclick = e => copyTxt(e.currentTarget, m.text);
@@ -1030,35 +1038,47 @@ if (targetId) receive(targetId);
 /* ============ ÉMETTEUR : accusés de réception et reprise ============ */
 else {
   let items = null, peerId = null, linkText = null, session = null;
-  // Un seul identifiant PeerJS, valable à la fois pour le QR, le lien complet
-  // et le code PC à PC. L'ancienne version ouvrait deux PeerJS émetteurs.
-  // Le code aléatoire est éphémère : une nouvelle page crée un autre code.
-  const oneTimeCode = genCode();
-  const peer = idlePeer = typeof globalThis.Peer === 'function' ? new Peer('tqrx-' + oneTimeCode, PEER_CFG) : null;
-  let pendingPcReady = null;
-  peer?.on('open', id => {
-    peerId = id;
-    if (pendingPcReady) { const cb = pendingPcReady; pendingPcReady = null; cb(oneTimeCode); }
-    if (items && session && !session.finished && !session.expired && !session.activeConn?.open && mode === 'phone' && $('v-pick').hidden === false) showQR();
-  });
-  peer?.on('error', e => {
-    if (e.type === 'network' && peer.disconnected && !peer.destroyed) {
-      try { peer.reconnect(); } catch (_) {}
-    } else if (!session?.activeConn || !session.activeConn.open) {
-      if (e.type === 'unavailable-id') {
-        fail('Ce code temporaire est déjà utilisé. Rechargez la page pour générer un nouveau code.');
-      } else $('sub').textContent = 'Service de connexion : ' + e.type + '. Rechargez si nécessaire.';
-    }
-  });
-  peer?.on('disconnected', () => { if (!peer.destroyed) { try { peer.reconnect(); } catch (e) {} } });
+  let peer = null, oneTimeCode = null, pendingPcReady = null;
+  function startPeer() {
+    if (typeof globalThis.Peer !== 'function') return;
+    oneTimeCode = genCode();
+    const pr = peer = idlePeer = new Peer('tqrx-' + oneTimeCode, PEER_CFG);
+    pr.on('open', id => {
+      if (pr !== peer) return;
+      peerId = id;
+      if (pendingPcReady) { const cb = pendingPcReady; pendingPcReady = null; cb(oneTimeCode); }
+    });
+    pr.on('error', e => {
+      if (pr !== peer) return;
+      if (e.type === 'network' && pr.disconnected && !pr.destroyed) {
+        try { pr.reconnect(); } catch (_) {}
+      } else if (!session?.activeConn?.open) {
+        if (e.type === 'unavailable-id') fail('Ce code temporaire est déjà utilisé. Rechargez la page pour générer un nouveau code.');
+        else $('sub').textContent = 'Service de connexion : ' + e.type + '. Rechargez si nécessaire.';
+      }
+    });
+    pr.on('disconnected', () => { if (pr === peer && !pr.destroyed) { try { pr.reconnect(); } catch (_) {} } });
+    serve(pr);
+  }
 
   const label = it => it.length > 1 ? it.length + ' fichiers' : it[0].file.name;
   const total = it => it.reduce((a, x) => a + x.file.size, 0);
   const uniqueShare = () => crypto.randomUUID ? crypto.randomUUID() : [...crypto.getRandomValues(new Uint8Array(16))].map(x => x.toString(16).padStart(2, '0')).join('');
-  const closeSession = s => {if(!s)return;s.finished=true;clearTimeout(s.expiry);for(const r of s.recipients.values()){try{r.conn?.close();}catch(_){}}};
+  const closeSession = s => {
+    if (!s || s.finished) return;
+    s.finished=true;
+    clearTimeout(s.expiry);
+    const previous=peer;
+    if (s===session) {
+      peer=idlePeer=peerId=pendingPcReady=null;
+      try { previous?.destroy(); } catch (_) {}
+    }
+    for (const r of s.recipients.values()) { try { r.conn?.close(); } catch (_) {} }
+  };
   const makeSession = () => {
     closeSession(session);
     if (!items && linkText === null) return null;
+    if (!peer) startPeer();
     const s = {id:uniqueShare(),items,link:linkText,total:items?total(items):0,recipients:new Map(),finished:false,activeConn:null,created:Date.now()};
     const expire=()=>{if(s.finished)return;if([...s.recipients.values()].some(r=>r.running)||Date.now()-s.lastActivity<SHARE_TTL){s.expiry=setTimeout(expire,SHARE_TTL);return;}s.expired=true;updateRecipients(s);closeSession(s);};
     s.lastActivity=Date.now();s.expiry=setTimeout(expire,SHARE_TTL);
@@ -1070,7 +1090,7 @@ else {
     setChip(label(it), total(it), it[0].file._n > 1 ? it[0].file._n + ' fichiers' : '');
     return true;
   };
-  const pick = async (en, root) => { if (!peer) { fail('Service de connexion indisponible. Rechargez la page.'); return; } if (!(await setItems(en, root))) return; if (peerId) showQR(); else $('sub').textContent = 'Connexion au service…'; };
+  const pick = async (en, root) => { if (await setItems(en, root)) openCode(showQR); };
   $('file').onchange = e => { pick(...fromInput(e.target.files)); e.target.value = ''; };
   $('dirBtn').onclick = () => $('dir').click();
   $('dir').onchange = e => { pick(...fromInput(e.target.files)); e.target.value = ''; };
@@ -1136,7 +1156,7 @@ else {
     const now=Date.now();incomingAttempts=incomingAttempts.filter(t=>now-t<10000);
     if(incomingAttempts.length>=30){c.close();return;}incomingAttempts.push(now);
     const s=session, client=c.metadata?.client;
-    if(!s || s.finished || s.expired || c.metadata?.version!==2 || typeof client!=='string' || !/^[a-zA-Z0-9-]{1,100}$/.test(client)){c.close();return;}
+    if(pr!==peer || !s || s.finished || s.expired || c.metadata?.version!==2 || typeof client!=='string' || !/^[a-zA-Z0-9-]{1,100}$/.test(client)){c.close();return;}
     let r=s.recipients.get(client);
     if(r?.running || r?.conn || (r?.complete && !s.items) || (!r && s.recipients.size>=MAX_RECIPIENTS)){c.close();return;}
     if(!r){r={conn:null,running:false,complete:false,bytes:0};s.recipients.set(client,r);}
@@ -1150,7 +1170,7 @@ else {
       if(typeof d!=='string'||d.length>16384||d.startsWith('RT1|'))return;
       let m;try{m=JSON.parse(d);}catch(_){return;}
       if(!m||typeof m!=='object')return;
-      if(m.type==='ready'&&m.share===s.id&&Number.isSafeInteger(m.nextIndex)&&m.nextIndex>=0&&m.nextIndex<=(s.items?.length||0))readyResolve(m.nextIndex);
+      if(m.type==='ready'&&m.share===s.id&&Number.isSafeInteger(m.nextIndex)&&m.nextIndex>=0&&m.nextIndex<=(s.items?.length||0))readyResolve({next:m.nextIndex, fast:m.fastBatch===true && m.nextIndex===0});
       if(m.type==='end-ack'&&m.share===s.id)doneResolve();
       if(m.type==='link-ack'&&s.link!==null)doneResolve();
     });
@@ -1165,33 +1185,40 @@ else {
         else {
           const hello=JSON.stringify({type:'manifest',share:s.id,files:s.items.map(x=>({name:x.file.name,size:x.file.size,mime:x.file.type}))});
           transfer=new ReliableTransfer({windowBytes:4*1024*1024,maxBufferedBytes:2*1024*1024,
-            validateIncoming:()=>false,onProgress:p=>{if(p.direction==='send'){r.bytes=r.base+p.transferred;updateRecipients(s);}},onError:()=>{}});
+            validateIncoming:()=>false,onProgress:p=>{if(p.direction==='send'){r.bytes=r.base+(p.batchOffset||0)+p.transferred;updateRecipients(s);}},onError:()=>{}});
           transfer.attachChannel(c.dataChannel,c.peerConnection);r.transfer=transfer;allocateBandwidth(s);
           if(new TextEncoder().encode(hello).length > (c.peerConnection?.sctp?.maxMessageSize || 65536))throw Error('Liste de fichiers trop longue. Regroupez les fichiers ou envoyez-les en plusieurs fois.');
           c.send(hello);const timer=setInterval(()=>{if(c.open)try{c.send(hello);}catch(_){}},1400);
-          let next;try{next=await wait(ready,30000,'Aucune réponse du destinataire.');}finally{clearInterval(timer);}
+          let handshake;try{handshake=await wait(ready,30000,'Aucune réponse du destinataire.');}finally{clearInterval(timer);}
+          const {next,fast}=handshake;
           r.base=s.items.slice(0,next).reduce((sum,x)=>sum+x.file.size,0);r.bytes=r.base;
-          for(let i=next;i<s.items.length;i++){
-            if(s.finished||r.conn!==c)throw Error('Session terminée.');
-            const file=s.items[i].file;await transfer.sendFile(file,{id:s.id+'-'+client+'-'+i});r.base+=file.size;r.bytes=r.base;
+          const outgoing=s.items.slice(next).map(({file},i)=>({file,id:s.id+'-'+client+'-'+(i+next)}));
+          if (typeof transfer.sendFiles === 'function') {
+            await transfer.sendFiles(outgoing,{fast});
+          } else {
+            // Previous cached transport during a rolling PWA update.
+            for(const {file,id} of outgoing){
+              if(s.finished||r.conn!==c)throw Error('Session terminée.');
+              await transfer.sendFile(file,{id});r.base+=file.size;r.bytes=r.base;
+            }
           }
+          if(s.finished||r.conn!==c)throw Error('Session terminée.');
           c.send(JSON.stringify({type:'end',share:s.id}));await wait(receivedEnd,25000,'Confirmation finale non reçue.');
         }
         r.complete=true;r.bytes=s.total;
-        addH('sent',s.items?label(s.items):s.link,s.total,true);
+        addH('sent',s.items?label(s.items):'Lien partagé',s.total,true);
       }catch(e){if(r.conn===c)r.lastError=e.message;}
       finally{transfer?.detachChannel();if(r.conn===c){r.running=false;r.conn=null;r.transfer=null;s.lastActivity=Date.now();allocateBandwidth(s);try{c.close();}catch(_){}updateRecipients(s);}if(s.expired&&![...s.recipients.values()].some(x=>x.running))closeSession(s);}
     });
   });
-  if(peer) serve(peer);
+  startPeer();
 
   /* --- Un seul pair émetteur et un code à 6 caractères (PC à PC / liens / QR) --- */
-  let pcCode = oneTimeCode;
   const pcLink = () => location.origin + location.pathname + '#' + peerId;
   const spaced = c => c.slice(0, 3) + ' ' + c.slice(3);
   function openCode(onReady) {
     if (!peer) { fail('Service de connexion indisponible. Vérifiez votre connexion Internet et rechargez la page.'); return; }
-    if (peer.open && peerId) onReady(pcCode);
+    if (peer.open && peerId) onReady(oneTimeCode);
     else {
       pendingPcReady = onReady;
       $('sub').textContent = 'Connexion au service PeerJS…';
@@ -1216,7 +1243,7 @@ else {
   $('pcdirBtn').onclick = () => $('pcdir').click();
   $('pcdir').onchange = e => { startPcShare(...fromInput(e.target.files)); e.target.value = ''; };
   wireDrop($('pcdrop'), startPcShare);
-  $('copyCode').onclick = e => copyTxt(e.currentTarget, pcCode);
+  $('copyCode').onclick = e => copyTxt(e.currentTarget, oneTimeCode);
   $('copyLink').onclick = e => copyTxt(e.currentTarget, pcLink());
   $('codeCancel').onclick = cancelCode;
   const go = (inp, err) => () => {
@@ -1230,7 +1257,7 @@ else {
     const t = $('linkIn').value.trim(); if (t.length>10000){$('linkErr').textContent='Lien trop long.';return;} if (!t) { $('linkErr').textContent = 'Collez d\'abord un lien.'; return; }
     $('linkErr').textContent = ''; startLinkShare(t);
   };
-  $('lcopyCode').onclick = e => copyTxt(e.currentTarget, pcCode);
+  $('lcopyCode').onclick = e => copyTxt(e.currentTarget, oneTimeCode);
   $('lcopyLink').onclick = e => copyTxt(e.currentTarget, pcLink());
   $('lcancel').onclick = cancelCode; $('lscan').onclick = startScan;
 
